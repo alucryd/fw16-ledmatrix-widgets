@@ -5,8 +5,8 @@ meant to run as systemd user services.
 
 | Daemon | Shows |
 |---|---|
-| `claude-matrix` | Claude plan usage (session and weekly), reset countdown, and whether Claude Code is working |
-| `ai-matrix` | [zeroclaw](https://github.com/zeroclaw-labs/zeroclaw) agent activity and [gufo](https://github.com/gufo-org/gufo) inference throughput |
+| `frontier-ai-matrix` | Claude and Codex plan usage (session and weekly), reset countdowns, and whether each agent is working |
+| `local-ai-matrix` | [zeroclaw](https://github.com/zeroclaw-labs/zeroclaw) agent activity and [gufo](https://github.com/gufo-org/gufo) inference throughput |
 
 Each daemon drives one module. Both follow a shared brightness setting that a single
 keybind can cycle.
@@ -36,58 +36,78 @@ ls -l /dev/serial/by-path/
 The services below are templates whose instance name is that by-path name, for example
 `pci-0000:c1:00.3-usb-0:3.3:1.0`.
 
-## claude-matrix
+## frontier-ai-matrix
 
 ### Layout
 
-| Rows | Content |
+Claude takes the left half (columns 0-3), Codex the right half (columns 5-8).
+
+| Rows | Content in each half |
 |---|---|
-| 0-23 | Session bar (columns 0-3) and weekly bar (columns 5-8), filling from the bottom |
-| 25-33 | The Claude spark: spinning while Claude Code works, dim and still when idle |
+| 0-3 | 4x4 label: `A` for Anthropic, `o` for OpenAI |
+| 5-26 | Session bar (2 columns) and weekly bar (2 columns), filling from the bottom |
+| 28-33 | Activity tile, like local-ai-matrix's agent tiles: dim outline when idle, bouncing bar while the agent works |
 
 In each bar, bright pixels are the percentage used and dim pixels are how much of the window
 has elapsed. Bright above dim means usage is outpacing the window.
 
-When a limit is used up, the whole display shows the time until it resets instead, for
-example `45M`, `14H05` or `3D14H`, centred vertically.
+When a limit is used up, that half shows the time until it resets instead, for example
+`45M`, `14H05` or `3D14H`, stacked and centred vertically over the whole half, label
+included. The other half keeps working.
 
 ### Data sources
 
-- **Usage** comes from Claude Code's
+- **Claude usage** comes from Claude Code's
   [status line data](https://code.claude.com/docs/en/statusline#rate-limit-usage), which
   carries the plan's session and weekly limits for Pro and Max subscribers. The
-  `claude-matrix statusline` command saves them to `$XDG_RUNTIME_DIR/claude-matrix-usage.json`
-  whenever Claude Code updates its status line, so there is no polling while you use it.
-- **Fallback usage**: when Claude Code hasn't reported for 10 minutes, for example after a
-  reboot, the daemon polls `https://api.anthropic.com/api/oauth/usage`, the undocumented
-  endpoint behind Claude Code's `/usage`, at most every 10 minutes. It uses the OAuth token
-  in `~/.claude/.credentials.json`, or `$CLAUDE_CONFIG_DIR` if set, and never refreshes it.
-  The newest data from either source wins.
-- **Activity** comes from Claude Code hooks. Each session gets a marker file in
-  `$XDG_RUNTIME_DIR/claude-matrix` while it works. Claude Code does not report Esc
-  interrupts, so markers older than 10 minutes count as idle.
+  `frontier-ai-matrix statusline` command saves them to
+  `$XDG_RUNTIME_DIR/frontier-ai-matrix-claude-usage.json` whenever Claude Code updates its
+  status line, so there is no polling while you use it.
+- **Claude fallback usage**: when Claude Code hasn't reported for 10 minutes, for example
+  after a reboot, the daemon polls `https://api.anthropic.com/api/oauth/usage`, the
+  undocumented endpoint behind Claude Code's `/usage`, at most every 10 minutes. It uses the
+  OAuth token in `~/.claude/.credentials.json`, or `$CLAUDE_CONFIG_DIR` if set, and never
+  refreshes it. The newest data from either source wins.
+- **Codex usage** comes from the `token_count` events Codex writes to its session logs in
+  `~/.codex/sessions`, or `$CODEX_HOME/sessions`. The daemon checks the newest log every 5
+  seconds. Codex logs limits only when it gets a response, so after a window resets the bar
+  stays empty until the next Codex turn.
+- **Activity** comes from each agent's hooks. Each session gets a marker file in
+  `$XDG_RUNTIME_DIR/frontier-ai-matrix/<claude|codex>` while it works. Neither agent reports
+  Esc interrupts, so markers older than 10 minutes count as idle.
 
-### Hooks
+### Claude Code hooks
 
 Add these to the `hooks` section of `~/.claude/settings.json`, next to any existing entries:
 
 ```json
-"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "~/.cargo/bin/claude-matrix busy", "timeout": 5}]}],
-"PreToolUse":       [{"hooks": [{"type": "command", "command": "~/.cargo/bin/claude-matrix busy", "timeout": 5}]}],
-"PostToolUse":      [{"hooks": [{"type": "command", "command": "~/.cargo/bin/claude-matrix busy", "timeout": 5}]}],
-"Stop":             [{"hooks": [{"type": "command", "command": "~/.cargo/bin/claude-matrix idle", "timeout": 5}]}],
-"SessionEnd":       [{"hooks": [{"type": "command", "command": "~/.cargo/bin/claude-matrix idle", "timeout": 5}]}]
+"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "~/.cargo/bin/frontier-ai-matrix busy claude", "timeout": 5}]}],
+"PreToolUse":       [{"hooks": [{"type": "command", "command": "~/.cargo/bin/frontier-ai-matrix busy claude", "timeout": 5}]}],
+"PostToolUse":      [{"hooks": [{"type": "command", "command": "~/.cargo/bin/frontier-ai-matrix busy claude", "timeout": 5}]}],
+"Stop":             [{"hooks": [{"type": "command", "command": "~/.cargo/bin/frontier-ai-matrix idle claude", "timeout": 5}]}],
+"SessionEnd":       [{"hooks": [{"type": "command", "command": "~/.cargo/bin/frontier-ai-matrix idle claude", "timeout": 5}]}]
+```
+
+### Codex hooks
+
+Codex reads the same format from `~/.codex/hooks.json`. Add these next to any existing entries:
+
+```json
+"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "~/.cargo/bin/frontier-ai-matrix busy codex", "timeout": 5}]}],
+"PreToolUse":       [{"hooks": [{"type": "command", "command": "~/.cargo/bin/frontier-ai-matrix busy codex", "timeout": 5}]}],
+"PostToolUse":      [{"hooks": [{"type": "command", "command": "~/.cargo/bin/frontier-ai-matrix busy codex", "timeout": 5}]}],
+"Stop":             [{"hooks": [{"type": "command", "command": "~/.cargo/bin/frontier-ai-matrix idle codex", "timeout": 5}]}]
 ```
 
 The hook commands read the session ID from the hook's JSON input and never fail, so a
-broken setup can't get in Claude Code's way.
+broken setup can't get in the agent's way.
 
 ### Status line
 
-Add this to `~/.claude/settings.json` so the daemon gets usage without polling:
+Add this to `~/.claude/settings.json` so the daemon gets Claude usage without polling:
 
 ```json
-"statusLine": {"type": "command", "command": "~/.cargo/bin/claude-matrix statusline"}
+"statusLine": {"type": "command", "command": "~/.cargo/bin/frontier-ai-matrix statusline"}
 ```
 
 It prints the limits as the status line, for example `session 24% · week 41%`. Like any
@@ -101,20 +121,20 @@ line, so without a terminal session the daemon relies on the fallback polling.
 ### Service
 
 ```sh
-cp systemd/claude-matrix@.service ~/.config/systemd/user/
+cp systemd/frontier-ai-matrix@.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now 'claude-matrix@<by-path name>'
+systemctl --user enable --now 'frontier-ai-matrix@<by-path name>'
 ```
 
-## ai-matrix
+## local-ai-matrix
 
 ### Layout
 
 | Rows | Columns | Content |
 |---|---|---|
-| 0-7 | 0-3 and 5-8 | One tile per zeroclaw agent, the first two by name |
-| 0-7 | 4 | gufo sessions, stacking from the bottom |
-| 9-33 | all | gufo throughput history, newest row at the bottom, one row per 3 seconds |
+| 0-26 | all | gufo throughput history, newest row at the bottom, one row per 3 seconds |
+| 28-33 | 0-3 and 5-8 | One tile per zeroclaw agent, the first two by name |
+| 28-33 | 4 | gufo sessions, stacking from the bottom, up to 6 |
 
 Agent tiles:
 
@@ -135,7 +155,9 @@ and dim pixels are prompt tokens per second.
 - **zeroclaw**: the gateway's event stream at `/api/events`, seeded from
   `/api/events/history` on each connection. Turns without an end event stop counting after
   an hour. The daemon reconnects on its own, and only logs when the error changes.
-- **gufo**: the Prometheus text at `/metrics`, polled every row. Throughput is computed from
+- **gufo**, behind agentgateway: every row, each gufo's Prometheus text is read at
+  `/metrics/<name>` on agentgateway, for every name on the command line, then summed.
+  Throughput is computed from
   `llamacpp:tokens_predicted_total` and `llamacpp:prompt_tokens_total`. Sessions come from
   `llamacpp:requests_processing` and `llamacpp:requests_deferred`.
 
@@ -150,27 +172,45 @@ The gateway requires a bearer token from its pairing flow. Exchange a one-time p
 and store the token where the daemon reads it:
 
 ```sh
-mkdir -p -m 700 ~/.config/ai-matrix
+mkdir -p -m 700 ~/.config/local-ai-matrix
 curl -s -X POST -H 'X-Pairing-Code: <code>' https://<zeroclaw>/pair \
-  | jq -r .token > ~/.config/ai-matrix/zeroclaw-token
-chmod 600 ~/.config/ai-matrix/zeroclaw-token
+  | jq -r .token > ~/.config/local-ai-matrix/zeroclaw-token
+chmod 600 ~/.config/local-ai-matrix/zeroclaw-token
+```
+
+### agentgateway routes
+
+agentgateway's own metrics count tokens only when a request finishes and have no queue
+gauge, so the daemon reads gufo's metrics instead, through one unauthenticated agentgateway
+route per gufo that maps `/metrics/<name>` to that gufo's `/metrics`:
+
+```yaml
+- name: metrics-<name>
+  matches:
+  - path:
+      exact: /metrics/<name>
+  policies:
+    urlRewrite:
+      path:
+        full: /metrics
+  # plus your backend pointing at that gufo
 ```
 
 ### Service
 
-The unit passes the zeroclaw and gufo URLs on the command line. Edit `ExecStart` in
-`systemd/ai-matrix@.service` for your hosts, then:
+The unit passes the zeroclaw and agentgateway URLs and the gufo names on the command line.
+Edit `ExecStart` in `systemd/local-ai-matrix@.service` for your hosts, then:
 
 ```sh
-cp systemd/ai-matrix@.service ~/.config/systemd/user/
+cp systemd/local-ai-matrix@.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now 'ai-matrix@<by-path name>'
+systemctl --user enable --now 'local-ai-matrix@<by-path name>'
 ```
 
 To run it by hand:
 
 ```sh
-ai-matrix /dev/serial/by-path/<by-path name> https://<zeroclaw> https://<gufo>/metrics
+local-ai-matrix /dev/serial/by-path/<by-path name> https://<zeroclaw> https://<agentgateway> <gufo>...
 ```
 
 ## Brightness
@@ -179,7 +219,7 @@ Either binary cycles the shared brightness level, from low to medium to high to 
 to low:
 
 ```sh
-claude-matrix cycle-brightness
+frontier-ai-matrix cycle-brightness
 ```
 
 Running daemons pick up the change within a frame, and the level survives restarts. It is
@@ -201,7 +241,7 @@ unevenly.
 A niri keybind, with the full path since niri may not have `~/.cargo/bin` on its `PATH`:
 
 ```kdl
-Mod+Shift+B { spawn "/home/<user>/.cargo/bin/claude-matrix" "cycle-brightness"; }
+Mod+Shift+B { spawn "/home/<user>/.cargo/bin/frontier-ai-matrix" "cycle-brightness"; }
 ```
 
 ## Tuning
@@ -212,14 +252,14 @@ adjusted by eye:
 | File | Knobs |
 |---|---|
 | `src/matrix.rs` | Brightness levels, and the faintest output that lights LEDs evenly |
-| `src/bin/claude-matrix.rs` | Spark spin speed |
-| `src/bin/ai-matrix.rs` | Seconds per history row, tokens per second for a full row, queued-session brightness |
+| `src/bin/frontier-ai-matrix.rs` | Label brightness |
+| `src/bin/local-ai-matrix.rs` | Seconds per history row, tokens per second for a full row, queued-session brightness |
 
 The countdown font is in `src/font.rs`. After a change, reinstall and restart the services.
 
 ## Troubleshooting
 
-- **Logs**: `journalctl --user-unit 'claude-matrix@*' --user-unit 'ai-matrix@*'`. This
+- **Logs**: `journalctl --user-unit 'frontier-ai-matrix@*' --user-unit 'local-ai-matrix@*'`. This
   also works on systems without a per-user journal, where `journalctl --user` finds nothing.
 - **The service restarts after suspend or unplugging.** That's expected: a failed serial
   write ends the process and systemd starts it again after 5 seconds.

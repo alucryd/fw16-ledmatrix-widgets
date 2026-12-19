@@ -1,19 +1,21 @@
 //! Show local AI activity on a Framework LED matrix: zeroclaw agents and gufo throughput.
 //!
-//!   ai-matrix <serial-dev> <zeroclaw-url> <gufo-metrics-url>
-//!   ai-matrix cycle-brightness   next brightness level for all matrices, then off
+//!   local-ai-matrix <serial-dev> <zeroclaw-url> <agentgateway-url> <gufo>...
+//!   local-ai-matrix cycle-brightness   next brightness level for all matrices, then off
 //!
-//! The zeroclaw bearer token is read from ~/.config/ai-matrix/zeroclaw-token, as returned
-//! by zeroclaw's `POST /pair` with an `X-Pairing-Code` header.
+//! The zeroclaw bearer token is read from ~/.config/local-ai-matrix/zeroclaw-token, as returned
+//! by zeroclaw's `POST /pair` with an `X-Pairing-Code` header. agentgateway's own metrics only count tokens per
+//! finished request, so each gufo's /metrics is read through an agentgateway route at
+//! /metrics/<gufo>, and summed.
 //!
 //! Layout (9x34):
-//! - Rows 0-7: one tile per zeroclaw agent, first two by name, cols 0-3 and 5-8.
+//! - Rows 0-26: gufo throughput history, newest row at the bottom, one row per ROW_SECS.
+//!   Bright = generated tokens/s, dim = prompt tokens/s.
+//! - Rows 28-33: one tile per zeroclaw agent, first two by name, cols 0-3 and 5-8.
 //!   Dark = zeroclaw unreachable, dim outline = idle, bouncing bar = working,
 //!   full flash = tool call, outline flash = failed tool call.
-//! - Col 4, rows 0-7, between the tiles: gufo sessions from the bottom up.
+//! - Col 4, rows 28-33, between the tiles: gufo sessions from the bottom up.
 //!   Bright = running, mid = waiting for a session. Needs gufo's live metrics.
-//! - Rows 9-33: gufo throughput history, newest row at the bottom, one row per ROW_SECS.
-//!   Bright = generated tokens/s, dim = prompt tokens/s.
 
 use chrono::{DateTime, Utc};
 use fw16_ledmatrix_widgets::matrix::{self, DIM, Frame, HEIGHT, WIDTH};
@@ -26,12 +28,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-const TILE_ROWS: usize = 8;
-const HIST_TOP: usize = 9;
-const HIST_ROWS: usize = HEIGHT - HIST_TOP;
+/// Same size as frontier-ai-matrix's activity tiles.
+const TILE_ROWS: usize = 6;
+const TILE_TOP: usize = HEIGHT - TILE_ROWS;
+const HIST_ROWS: usize = TILE_TOP - 1;
 /// Calibration knob: queued sessions, must stay distinct from DIM tile outlines.
 const QUEUED: u8 = 80;
-/// Calibration knob: seconds per history row, 25 rows = 75 seconds.
+/// Calibration knob: seconds per history row, 27 rows = 81 seconds.
 const ROW_SECS: u64 = 3;
 /// Calibration knobs: tokens/s that fill the full width.
 const GEN_MAX: f64 = 60.0;
@@ -74,17 +77,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("brightness {}", matrix::cycle_brightness()?);
         return Ok(());
     }
-    let [dev, zeroclaw, metrics] = &args[..] else {
-        eprintln!("usage: ai-matrix <serial-dev> <zeroclaw-url> <gufo-metrics-url>");
-        eprintln!("       ai-matrix cycle-brightness");
+    let [dev, zeroclaw, gateway, gufos @ ..] = &args[..] else {
+        eprintln!(
+            "usage: local-ai-matrix <serial-dev> <zeroclaw-url> <agentgateway-url> <gufo>..."
+        );
+        eprintln!("       local-ai-matrix cycle-brightness");
         std::process::exit(2)
     };
-    let token_path = PathBuf::from(env::var_os("HOME").unwrap_or_default())
-        .join(".config/ai-matrix/zeroclaw-token");
-    let token = fs::read_to_string(&token_path)
-        .map_err(|e| format!("{}: {e}", token_path.display()))?
-        .trim()
-        .to_string();
+    let secret = |name: &str| -> Result<String, String> {
+        let path = PathBuf::from(env::var_os("HOME").unwrap_or_default())
+            .join(".config/local-ai-matrix")
+            .join(name);
+        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(text.trim().to_string())
+    };
+    let token = secret("zeroclaw-token")?;
+    let gateway = gateway.trim_end_matches('/');
 
     let agents = Arc::new(Mutex::new(Agents::default()));
     let url = zeroclaw.trim_end_matches('/').to_string();
@@ -112,7 +120,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     matrix::run(dev, |t| {
         if Instant::now() >= next_row {
             next_row += Duration::from_secs(ROW_SECS);
-            let sample = match fetch_sample(metrics) {
+            let sample = match fetch_sample(gateway, gufos) {
                 Ok(sample) => {
                     logged.clear();
                     Some(sample)
@@ -124,7 +132,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     None
                 }
             };
-            // Counters drop when gufo restarts, clamp instead of drawing a negative rate.
+            // Counters drop when gufo restarts or a model unloads, clamp instead of drawing a negative rate.
             let row = match (last, sample) {
                 (Some(a), Some(b)) => {
                     let secs = (b.at - a.at).as_secs_f64();
@@ -213,25 +221,40 @@ fn apply(agents: &mut Agents, ev: &Value, live: Option<Instant>) {
     }
 }
 
-fn fetch_sample(url: &str) -> Result<Sample, Box<dyn Error>> {
-    let text = ureq::get(url)
-        .timeout(Duration::from_secs(3))
-        .call()?
-        .into_string()?;
-    let metric = |name: &str| -> Option<f64> {
-        text.lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
-    };
-    let counter = |name: &str| metric(name).ok_or(format!("{name} missing"));
-    // Upstream gufo has no session gauges, show none rather than failing.
-    let gauge = |name: &str| metric(name).unwrap_or(0.0).max(0.0) as usize;
-    Ok(Sample {
+fn fetch_sample(gateway: &str, gufos: &[String]) -> Result<Sample, Box<dyn Error>> {
+    let mut sample = Sample {
         at: Instant::now(),
-        generated: counter(GEN_METRIC)?,
-        prompt: counter(PROMPT_METRIC)?,
-        running: gauge(RUNNING_METRIC),
-        queued: gauge(QUEUED_METRIC),
-    })
+        generated: 0.0,
+        prompt: 0.0,
+        running: 0,
+        queued: 0,
+    };
+    for gufo in gufos {
+        let text = match ureq::get(&format!("{gateway}/metrics/{gufo}"))
+            .timeout(Duration::from_secs(3))
+            .call()
+        {
+            Ok(r) => r.into_string()?,
+            // Servers without a metrics endpoint, like an embedding-only gufo.
+            Err(ureq::Error::Status(404, _)) => continue,
+            Err(e) => return Err(format!("{gufo}: {e}").into()),
+        };
+        let metric = |name: &str| -> Option<f64> {
+            text.lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+        };
+        // Embedding-only gufo serves /metrics without token counters since 0.38.
+        let (Some(generated), Some(prompt)) = (metric(GEN_METRIC), metric(PROMPT_METRIC)) else {
+            continue;
+        };
+        // Upstream gufo has no session gauges, show none rather than failing.
+        let gauge = |name: &str| metric(name).unwrap_or(0.0).max(0.0) as usize;
+        sample.generated += generated;
+        sample.prompt += prompt;
+        sample.running += gauge(RUNNING_METRIC);
+        sample.queued += gauge(QUEUED_METRIC);
+    }
+    Ok(sample)
 }
 
 fn render(
@@ -252,7 +275,7 @@ fn render(
                 (age < FLASH).then(|| (1.0 - age.as_secs_f64() / FLASH.as_secs_f64(), ok))
             });
             for (x, col) in f[i * 5..i * 5 + 4].iter_mut().enumerate() {
-                for (y, px) in col[..TILE_ROWS].iter_mut().enumerate() {
+                for (y, px) in col[TILE_TOP..].iter_mut().enumerate() {
                     let edge = x == 0 || x == 3 || y == 0 || y == TILE_ROWS - 1;
                     let mut v = if edge { DIM } else { 0 };
                     if busy {
@@ -271,7 +294,7 @@ fn render(
     }
     if let Some((running, queued)) = sessions {
         let lit = (0..running).map(|_| 255).chain((0..queued).map(|_| QUEUED));
-        for (y, v) in (0..TILE_ROWS).rev().zip(lit) {
+        for (y, v) in (TILE_TOP..HEIGHT).rev().zip(lit) {
             f[WIDTH / 2][y] = v;
         }
     }
@@ -279,7 +302,7 @@ fn render(
     for (i, &(generated, prompt)) in history.iter().rev().enumerate() {
         let (g, p) = (width(generated, GEN_MAX), width(prompt, PROMPT_MAX));
         for (x, col) in f.iter_mut().enumerate() {
-            col[HEIGHT - 1 - i] = if x < g {
+            col[HIST_ROWS - 1 - i] = if x < g {
                 255
             } else if x < p {
                 DIM
@@ -307,6 +330,7 @@ mod tests {
 
     #[test]
     fn turns_and_tool_calls_drive_tiles() {
+        const T: usize = TILE_TOP;
         let mut a = Agents {
             connected: true,
             ..Default::default()
@@ -324,34 +348,37 @@ mod tests {
         assert!(a.by_name["cortana"].flash.is_none());
         let f = render(&a, None, &VecDeque::new(), 0.0, now, utc);
         // Cortana (left, idle): outline only. Glados (right, busy): bar at the top at t=0.
-        assert_eq!((f[0][0], f[1][1], f[1][TILE_ROWS - 1]), (DIM, 0, DIM));
-        assert_eq!(f[6][0], 255);
-        assert_eq!(f[6][TILE_ROWS - 2], 0);
+        assert_eq!((f[0][T], f[1][T + 1], f[1][HEIGHT - 1]), (DIM, 0, DIM));
+        assert_eq!(f[6][T], 255);
+        assert_eq!(f[6][HEIGHT - 2], 0);
 
         // A live failed tool call flashes only the outline.
         let failed = json!({"success": false});
         apply(&mut a, &ev("tool_call", "cortana", "c2", failed), Some(now));
         let f = render(&a, None, &VecDeque::new(), 0.0, now, utc);
-        assert_eq!((f[0][0], f[1][1]), (255, 0));
+        assert_eq!((f[0][T], f[1][T + 1]), (255, 0));
         apply(
             &mut a,
             &ev("tool_call", "cortana", "c2", json!({})),
             Some(now),
         );
-        assert_eq!(render(&a, None, &VecDeque::new(), 0.0, now, utc)[1][1], 255);
         assert_eq!(
-            render(&a, None, &VecDeque::new(), 0.0, now + FLASH, utc)[1][1],
+            render(&a, None, &VecDeque::new(), 0.0, now, utc)[1][T + 1],
+            255
+        );
+        assert_eq!(
+            render(&a, None, &VecDeque::new(), 0.0, now + FLASH, utc)[1][T + 1],
             0
         );
 
         // Turns that never ended go stale, and a lost connection blanks the tiles.
         assert_eq!(
-            render(&a, None, &VecDeque::new(), 0.0, now, utc + STALE_TURN * 2)[6][0],
+            render(&a, None, &VecDeque::new(), 0.0, now, utc + STALE_TURN * 2)[6][T],
             DIM
         );
         a.connected = false;
         let f = render(&a, None, &VecDeque::new(), 0.0, now, utc);
-        assert!(f.iter().all(|col| col[..TILE_ROWS].iter().all(|&v| v == 0)));
+        assert!(f.iter().all(|col| col[T..].iter().all(|&v| v == 0)));
     }
 
     #[test]
@@ -359,10 +386,10 @@ mod tests {
         let (a, now, utc) = (Agents::default(), Instant::now(), Utc::now());
         let column = |sessions| render(&a, sessions, &VecDeque::new(), 0.0, now, utc)[4];
         let col = column(Some((2, 1)));
-        assert_eq!(col[..TILE_ROWS], [0, 0, 0, 0, 0, QUEUED, 255, 255]);
-        assert!(column(Some((10, 3)))[..TILE_ROWS].iter().all(|&v| v == 255));
+        assert_eq!(col[TILE_TOP..], [0, 0, 0, QUEUED, 255, 255]);
+        assert!(column(Some((10, 3)))[TILE_TOP..].iter().all(|&v| v == 255));
         assert!(
-            column(None)[..TILE_ROWS].iter().all(|&v| v == 0),
+            column(None)[TILE_TOP..].iter().all(|&v| v == 0),
             "gufo unreachable"
         );
     }
@@ -374,11 +401,11 @@ mod tests {
         let f = render(&a, None, &history, 0.0, Instant::now(), Utc::now());
         let row = |y: usize| (0..WIDTH).map(|x| f[x][y]).collect::<Vec<_>>();
         // Newest: a trickle still lights one pixel.
-        assert_eq!(row(HEIGHT - 1), [255, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(row(HEIGHT - 2), [0; 9]);
+        assert_eq!(row(HIST_ROWS - 1), [255, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(row(HIST_ROWS - 2), [0; 9]);
         // Oldest: half-speed generation over full-speed prompt processing.
         assert_eq!(
-            row(HEIGHT - 3),
+            row(HIST_ROWS - 3),
             [255, 255, 255, 255, 255, DIM, DIM, DIM, DIM]
         );
     }
