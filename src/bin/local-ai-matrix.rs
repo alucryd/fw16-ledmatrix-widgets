@@ -37,8 +37,8 @@ const QUEUED: u8 = 80;
 /// Calibration knob: seconds per history row, 27 rows = 81 seconds.
 const ROW_SECS: u64 = 3;
 /// Calibration knobs: tokens/s that fill the full width.
-const GEN_MAX: f64 = 60.0;
-const PROMPT_MAX: f64 = 1500.0;
+const GEN_MAX: f64 = 120.0;
+const PROMPT_MAX: f64 = 3000.0;
 const GEN_METRIC: &str = "llamacpp:tokens_predicted_total";
 const PROMPT_METRIC: &str = "llamacpp:prompt_tokens_total";
 const RUNNING_METRIC: &str = "llamacpp:requests_processing";
@@ -397,7 +397,7 @@ mod tests {
     #[test]
     fn history_rows_scroll_up_from_the_bottom() {
         let a = Agents::default();
-        let history = VecDeque::from([(30.0, 1500.0), (0.0, 0.0), (0.1, 0.0)]);
+        let history = VecDeque::from([(GEN_MAX / 2.0, PROMPT_MAX), (0.0, 0.0), (0.1, 0.0)]);
         let f = render(&a, None, &history, 0.0, Instant::now(), Utc::now());
         let row = |y: usize| (0..WIDTH).map(|x| f[x][y]).collect::<Vec<_>>();
         // Newest: a trickle still lights one pixel.
